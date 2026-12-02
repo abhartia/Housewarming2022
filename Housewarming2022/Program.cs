@@ -271,13 +271,25 @@ namespace Housewarming2022
                 // Corridor bulb: lead-in to the lounge, only the faintest tint
                 Set(new Selector.LightId(Rig.Corridor.Id), Accent(topColours[2], CorridorAccent));
 
-                // Kitchen cabinet strip: zone 0 is the end nearest the TV. It opens with the image's best accent
-                // (shared with the TV and lounge), then the bottom half's accents, fading to plain warm white.
-                Color?[] kitchenColours = new[] { topColours[0] }.Concat(bottomColours).ToArray();
-                List<string> kitchenSegments = Rig.KitchenStrip.Segments(Enumerable.Repeat(1, KitchenStripAccents.Length).ToArray());
-                for (int i = 0; i < kitchenSegments.Count; i++)
+                // Kitchen cabinet strip: two soft pools of colour on a warm white strip, one from the image's best
+                // accent and one from the bottom half's. Each song puts them somewhere new, roughly opposite each
+                // other, so over an evening the colour moves along the whole cabinet instead of sitting in one corner.
+                int zones = Rig.KitchenStrip.Zones;
+                int firstCentre = PoolPlacement.Next(zones);
+                int secondCentre = (firstCentre + zones / 2 + PoolPlacement.Next(-zones / 8, zones / 8 + 1) + zones) % zones;
+                var pools = new[]
                 {
-                    Set(Rig.KitchenStrip.ZoneSelector(kitchenSegments[i]), Accent(kitchenColours[i], KitchenStripAccents[i]));
+                    (Centre: firstCentre, Colour: topColours[0], Peak: KitchenPoolAccents[0]),
+                    (Centre: secondCentre, Colour: bottomColours[0], Peak: KitchenPoolAccents[1]),
+                };
+                for (int zone = 0; zone < zones; zone++)
+                {
+                    // Each zone takes whichever pool tints it most; strength falls off linearly from the pool centre
+                    var strongest = pools
+                        .Select(p => (p.Colour, Strength: p.Peak * Math.Max(0, 1 - Math.Abs(zone - p.Centre) / KitchenPoolRadius)))
+                        .OrderByDescending(p => p.Strength)
+                        .First();
+                    Set(Rig.KitchenStrip.ZoneSelector($"{zone}-{zone}"), Accent(strongest.Colour, Math.Round(strongest.Strength, 2)));
                 }
 
                 try
@@ -299,8 +311,10 @@ namespace Housewarming2022
         const double TvStripAccent = 0.4;
         const double BulbAccent = 0.18;
         const double CorridorAccent = 0.08;
-        // One entry per kitchen strip segment, starting at the TV end
-        static readonly double[] KitchenStripAccents = { 0.3, 0.18, 0.08, 0, 0, 0, 0 };
+        // Kitchen strip pools: peak tint of the first and second pool, and how many zones each reaches either side
+        static readonly double[] KitchenPoolAccents = { 0.3, 0.2 };
+        const double KitchenPoolRadius = 4;
+        static readonly Random PoolPlacement = new Random();
 
         // Choosing accents: the amber hue of warm white, how much a warm colour still counts next to a
         // contrasting one, and how saturated a colour must be to count as a hue rather than grey
