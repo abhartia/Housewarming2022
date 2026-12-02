@@ -169,7 +169,6 @@ namespace Housewarming2022
         {
             Dictionary<string, List<Color>> tops = new Dictionary<string, List<Color>>();
             Dictionary<string, List<Color>> bottoms = new Dictionary<string, List<Color>>();
-            Dictionary<string, List<Color>> benchstrips = new Dictionary<string, List<Color>>();
             CurrentlyPlaying runningTrack = null;
 
             while (true)
@@ -199,58 +198,28 @@ namespace Housewarming2022
                 runningTrack = currentTrack;
                 Console.WriteLine($"Now playing: {(runningTrack.Item as FullTrack).Name} - {(runningTrack.Item as FullTrack).Artists.First().Name}");
 
-                var artist = await spotify.Artists.Get((runningTrack.Item as FullTrack).Artists.First().Id);
-
-                //Get album art
                 string imageURL = (runningTrack.Item as FullTrack).Album.Images.First().Url;
 
-                //Get artist art
-                string bottomImageURL = artist.Images.Count > 0 ? artist.Images.First().Url : imageURL;
-
-                //Get album art bitmap
                 Stopwatch sw = new Stopwatch();
                 sw.Start();
-
                 if (!tops.ContainsKey(imageURL))
                 {
                     Bitmap albumArt = new Bitmap(await GetBitmapFromUrlAsync(imageURL), new Size(200, 200));
-
-                    // Lounge and TV strip lights should be based on top half of album art
-                    Task<List<Color>> t1 = GetTopPrimaryColoursAsync(albumArt);
-                    Task<List<Color>> t2 = GetBottomPrimaryColoursAsync(albumArt);
-                    List<Color> topColours = await t1;
-                    tops.Add(imageURL, topColours);
-
-                    // Kitchen, bench strip and dining room lights should be based on bottom half of album art
-                    List<Color> bottomColours = await t2;
-                    bottoms.Add(imageURL, bottomColours);
-                }
-                if (!benchstrips.ContainsKey(bottomImageURL))
-                {
-                    Bitmap artistArt = new Bitmap(await GetBitmapFromUrlAsync(bottomImageURL), new Size(200, 200));
-
-                    // Lounge and TV strip lights should be based on top half of album art
-                    Task<List<Color>> t2 = GetBottomPrimaryColoursAsync(artistArt);
-
-                    // Kitchen, bench strip and dining room lights should be based on bottom half of album art
-                    List<Color> bottomArtistColours = await t2;
-                    benchstrips.Add(bottomImageURL, bottomArtistColours);
+                    Task<List<Color>> top = GetTopPrimaryColoursAsync(albumArt);
+                    Task<List<Color>> bottom = GetBottomPrimaryColoursAsync(albumArt);
+                    tops.Add(imageURL, await top);
+                    bottoms.Add(imageURL, await bottom);
                 }
                 Console.WriteLine("Art processed in ms: " + sw.ElapsedMilliseconds);
 
-                //Set lights
-                string[] topColourStrings = new string[8];
-                string[] bottomColourStrings = new string[8];
-                string[] bottomArtistColourStrings = new string[8];
-                for (int i = 0; i < 8; i++)
-                {
-                    // Length of tops and bottoms may be less than 8. If so, reiterate through the array
-                    topColourStrings[i] = ToHex(tops[imageURL][i % tops[imageURL].Count]);
-                    bottomColourStrings[i] = ToHex(bottoms[imageURL][i % bottoms[imageURL].Count]);
-                    bottomArtistColourStrings[i] = ToHex(benchstrips[bottomImageURL][i % benchstrips[bottomImageURL].Count]);
-                }
+                // Up to 8 accents per half, best first; when the art yields fewer, cycle through what it has.
+                // Entirely grey art yields none, and every light stays plain warm white (null accent).
+                Color?[] Cycle(List<Color> accents) => Enumerable.Range(0, 8)
+                    .Select(i => accents.Count == 0 ? (Color?)null : accents[i % accents.Count]).ToArray();
+                Color?[] topColours = Cycle(tops[imageURL]);
+                Color?[] bottomColours = Cycle(bottoms[imageURL]);
 
-                double targetBrightness = Math.Max(0.6, Math.Min(0.6 + (DateTime.Now.Hour - 16) * 0.2, 1));
+                double targetBrightness = PartyBrightness;
                 double duration = 1;
 
                 List<Task> updates = new List<Task>();
@@ -262,38 +231,37 @@ namespace Housewarming2022
                     Fast = true
                 }));
 
-                // TV strip (top half of album art): dominant colour in the middle, next two at either end.
+                // The room stays warm white; album art only tints it. See Accent() for how strength works.
+
+                // TV strip frames the album art on screen, so it carries the strongest accent:
+                // dominant colour in the middle, next two at either end.
                 // Skipped while no label is configured for it (strip not delivered yet).
                 if (Rig.TvStrip != null)
                 {
-                    string[] tvColours = { topColourStrings[1], topColourStrings[0], topColourStrings[2] };
+                    Color?[] tvColours = { topColours[1], topColours[0], topColours[2] };
                     List<string> tvSegments = Rig.TvStrip.Segments(new[] { 1, 2, 1 });
                     for (int i = 0; i < tvSegments.Count; i++)
                     {
-                        Set(Rig.TvStrip.ZoneSelector(tvSegments[i]), tvColours[i]);
+                        Set(Rig.TvStrip.ZoneSelector(tvSegments[i]), Accent(tvColours[i], TvStripAccent));
                     }
                 }
 
-                // Lounge bulbs (top half of album art)
+                // Lounge bulbs: warm white with a light tint of the two most vibrant album colours
                 for (int i = 0; i < Rig.LoungeBulbs.Count; i++)
                 {
-                    Set(new Selector.LightId(Rig.LoungeBulbs[i].Id), topColourStrings[i]);
+                    Set(new Selector.LightId(Rig.LoungeBulbs[i].Id), Accent(topColours[i], BulbAccent));
                 }
 
-                // Corridor bulb: least vibrant of the top colours, as a softer lead-in to the lounge
-                Set(new Selector.LightId(Rig.Corridor.Id), ToHex(tops[imageURL].Last()));
+                // Corridor bulb: lead-in to the lounge, only the faintest tint
+                Set(new Selector.LightId(Rig.Corridor.Id), Accent(topColours[2], CorridorAccent));
 
-                // Kitchen cabinet strip: zone 0 is the end nearest the TV, so it starts with the bottom half of
-                // the album art (blending into the TV strip) and fades into artist colours at the far end.
-                string[] kitchenColours =
-                {
-                    bottomColourStrings[0], bottomColourStrings[1], bottomColourStrings[2], bottomColourStrings[3],
-                    bottomArtistColourStrings[2], bottomArtistColourStrings[1], bottomArtistColourStrings[0]
-                };
-                List<string> kitchenSegments = Rig.KitchenStrip.Segments(Enumerable.Repeat(1, kitchenColours.Length).ToArray());
+                // Kitchen cabinet strip: zone 0 is the end nearest the TV. It opens with the image's best accent
+                // (shared with the TV and lounge), then the bottom half's accents, fading to plain warm white.
+                Color?[] kitchenColours = new[] { topColours[0] }.Concat(bottomColours).ToArray();
+                List<string> kitchenSegments = Rig.KitchenStrip.Segments(Enumerable.Repeat(1, KitchenStripAccents.Length).ToArray());
                 for (int i = 0; i < kitchenSegments.Count; i++)
                 {
-                    Set(Rig.KitchenStrip.ZoneSelector(kitchenSegments[i]), kitchenColours[i]);
+                    Set(Rig.KitchenStrip.ZoneSelector(kitchenSegments[i]), Accent(kitchenColours[i], KitchenStripAccents[i]));
                 }
 
                 try
@@ -307,7 +275,34 @@ namespace Housewarming2022
             }
         }
 
-        static string ToHex(Color c) => c.ToArgb().ToString("X8").Substring(2);
+        // Base white for every light, and how strongly an accent tints it (0 = plain warm white, 1 = full colour)
+        const int WarmKelvin = 2200;
+        const double PartyBrightness = 0.8;
+        const double TvStripAccent = 0.4;
+        const double BulbAccent = 0.18;
+        const double CorridorAccent = 0.08;
+        // One entry per kitchen strip segment, starting at the TV end
+        static readonly double[] KitchenStripAccents = { 0.3, 0.18, 0.08, 0, 0, 0, 0 };
+
+        // Choosing accents: the amber hue of warm white, how much a warm colour still counts next to a
+        // contrasting one, and how saturated a colour must be to count as a hue rather than grey
+        const double WarmHue = 30;
+        const double WarmHueBias = 0.25;
+        const double MinAccentSaturation = 0.1;
+        const double MinAccentChroma = 0.04;
+
+        /// <summary>
+        /// LIFX colour for warm white tinted towards the accent's hue at a fixed strength, so a muted but
+        /// clearly-hued colour (like a blue-grey sky) still shows. No accent means plain warm white.
+        /// </summary>
+        static string Accent(Color? c, double strength)
+        {
+            if (c == null || strength == 0)
+            {
+                return FormattableString.Invariant($"saturation:0 kelvin:{WarmKelvin}");
+            }
+            return FormattableString.Invariant($"hue:{c.Value.GetHue():0} saturation:{strength:0.00} kelvin:{WarmKelvin}");
+        }
 
         public static async Task<List<Color>> GetTopPrimaryColoursAsync(Bitmap bitmap)
         {
@@ -357,8 +352,10 @@ namespace Housewarming2022
             KMeans kmeans = new KMeans(8);
             KMeansClusterCollection clusters = kmeans.Learn(pixelData);
 
-            // Create a list to store colors and their vibrancy
-            List<Tuple<Color, double>> vibrantColors = new List<Tuple<Color, double>>();
+            // Rank clusters as accents against the warm-white base: how much of the image they cover, times how far
+            // their hue is from warm white. Warm browns and oranges disappear into the base anyway, so cooler hues
+            // (a blue sky, say) come first even when they're muted. Grey clusters aren't accents at all.
+            List<Tuple<Color, double>> accents = new List<Tuple<Color, double>>();
 
             foreach (var cluster in clusters.Where(s => s.Proportion > 0.038))
             {
@@ -368,17 +365,17 @@ namespace Housewarming2022
                     (int)(cluster.Centroid[2] * 255)
                 );
 
-                double vibrancy = CalculateVibrancy(color);
+                // Near-black clusters can have a high saturation ratio from a couple of points of channel imbalance
+                // (rgb(10,12,11) reads as 17% green), so a colour must also have visible chroma to count as a hue.
+                if (HsvSaturation(color) < MinAccentSaturation || Chroma(color) < MinAccentChroma)
+                {
+                    continue;
+                }
 
-                // Add the color and its vibrancy to the list
-                vibrantColors.Add(Tuple.Create(color, vibrancy));
+                accents.Add(Tuple.Create(color, cluster.Proportion * (WarmHueBias + HueContrastWithWarm(color))));
             }
 
-            // Sort the colors by vibrancy in descending order
-            vibrantColors = vibrantColors.OrderByDescending(c => c.Item2).ToList();
-
-            // Take the top 6 most vibrant colors
-            List<Color> topVibrantColors = vibrantColors.Take(8).Select(c => c.Item1).ToList();
+            List<Color> topVibrantColors = accents.OrderByDescending(c => c.Item2).Take(8).Select(c => c.Item1).ToList();
             if (top)
             {
                 Console.WriteLine("Top colors:");
@@ -396,23 +393,24 @@ namespace Housewarming2022
 
             Console.WriteLine();
 
-            // Return the top 6 most vibrant colors
+            // Best accents first; empty when the art is entirely grey
             return topVibrantColors;
         }
 
-        public static double CalculateVibrancy(Color color)
+        static double Chroma(Color c) => (Math.Max(c.R, Math.Max(c.G, c.B)) - Math.Min(c.R, Math.Min(c.G, c.B))) / 255.0;
+
+        static double HsvSaturation(Color c)
         {
-            // Vibrancy is influenced by the saturation and brightness of the color
-            double r = color.R / 255.0;
-            double g = color.G / 255.0;
-            double b = color.B / 255.0;
+            double max = Math.Max(c.R, Math.Max(c.G, c.B)) / 255.0;
+            double min = Math.Min(c.R, Math.Min(c.G, c.B)) / 255.0;
+            return max == 0 ? 0 : (max - min) / max;
+        }
 
-            double max = Math.Max(r, Math.Max(g, b));
-            double min = Math.Min(r, Math.Min(g, b));
-            double chroma = max - min;
-
-            // Return the chroma (a measure of color intensity) as a proxy for vibrancy
-            return chroma;
+        /// <summary>0 when the colour's hue matches warm white's amber, 1 when it's opposite (blue).</summary>
+        static double HueContrastWithWarm(Color c)
+        {
+            double distance = Math.Abs(c.GetHue() - WarmHue) % 360;
+            return Math.Min(distance, 360 - distance) / 180;
         }
 
         public static void PrintColorSquare(Color color)
