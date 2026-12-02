@@ -27,6 +27,10 @@ namespace Housewarming2022
         static string LifxAppToken = "";
         static string SpotifyClientID = "";
         static string SpotifySecret = "";
+        static string SpotifyDevice = "";
+        static string SpotifyPlaylist = "";
+
+        static LightRig Rig;
 
         static async Task Main(string[] args)
         {
@@ -36,11 +40,24 @@ namespace Housewarming2022
             LifxAppToken = configurationRoot["LifxAppToken"];
             SpotifyClientID = configurationRoot["SpotifyClientID"];
             SpotifySecret = configurationRoot["SpotifySecret"];
+            SpotifyDevice = configurationRoot["SpotifyDevice"];
+            SpotifyPlaylist = configurationRoot["SpotifyPlaylist"];
+
+            // Resolve every configured light against the LIFX account before starting Spotify,
+            // so a wrong label fails immediately instead of mid-party.
+            LifxCloudClient lifxClient = await CreateAsync(LifxAppToken);
+            List<Light> lights = await lifxClient.ListLights();
+            Console.WriteLine("Lights on this LIFX account:");
+            foreach (Light l in lights)
+            {
+                Console.WriteLine($"  '{l.Label}'  ({l.ProductName}, id {l.Id}, {(l.IsConnected ? "connected" : "OFFLINE")})");
+            }
+            Rig = LightRig.Resolve(configurationRoot.GetSection("Lights"), lights);
 
             SpotifyClientConfig config = SpotifyClientConfig.CreateDefault();
             OAuthClient oAuthClient = new OAuthClient(config);
 
-            _server = new EmbedIOAuthServer(new Uri("http://localhost:5000/callback"), 5000);
+            _server = new EmbedIOAuthServer(new Uri("http://127.0.0.1:5000/callback"), 5000);
             await _server.Start();
 
             _server.AuthorizationCodeReceived += OnAuthorizationCodeReceived;
@@ -85,7 +102,7 @@ namespace Housewarming2022
             OAuthClient oAuthClient = new OAuthClient(config);
             var tokenResponse = await oAuthClient.RequestToken(
               new AuthorizationCodeTokenRequest(
-                SpotifyClientID, SpotifySecret, response.Code, new Uri("http://localhost:5000/callback")
+                SpotifyClientID, SpotifySecret, response.Code, new Uri("http://127.0.0.1:5000/callback")
               )
             );
             string SpotifyAccessToken = tokenResponse.AccessToken;
@@ -93,19 +110,39 @@ namespace Housewarming2022
 
             SpotifyClient spotify = new SpotifyClient(tokenResponse.AccessToken);
 
-            DeviceResponse devices = await spotify.Player.GetAvailableDevices();
-            Paging<FullPlaylist> playlists = await spotify.Playlists.CurrentUsers();
+            Console.WriteLine("Spotify login OK.");
+
             try
             {
-                spotify.Player.ResumePlayback(new PlayerResumePlaybackRequest()
+                DeviceResponse devices = await spotify.Player.GetAvailableDevices();
+                Console.WriteLine("Spotify devices: " + string.Join(", ", devices.Devices.Select(d => $"'{d.Name}'")));
+                Device device = devices.Devices.FirstOrDefault(s => s.Name == SpotifyDevice);
+
+                // Spotify returns playlists one page at a time, so walk every page.
+                IList<FullPlaylist> playlists = await spotify.PaginateAll(await spotify.Playlists.CurrentUsers());
+                FullPlaylist playlist = playlists.FirstOrDefault(s => s.Name == SpotifyPlaylist);
+
+                if (device == null)
                 {
-                    DeviceId = devices.Devices.First(s => s.Name == "XboxOne").Id, //BHUPENDRAJOGI or XboxOne
-                    ContextUri = playlists.Items.First(s => s.Name == "30").Uri
-                });
+                    Console.WriteLine($"Spotify device '{SpotifyDevice}' not found. Open Spotify on it so it shows up, or fix SpotifyDevice in appSettings.json.");
+                }
+                else if (playlist == null)
+                {
+                    Console.WriteLine($"Playlist '{SpotifyPlaylist}' not found among your {playlists.Count} playlists.");
+                }
+                else
+                {
+                    await spotify.Player.ResumePlayback(new PlayerResumePlaybackRequest()
+                    {
+                        DeviceId = device.Id,
+                        ContextUri = playlist.Uri
+                    });
+                    Console.WriteLine($"Playing '{playlist.Name}' on '{device.Name}'.");
+                }
             }
             catch (Exception err)
             {
-                Debug.WriteLine(err.ToString());
+                Console.WriteLine("Couldn't start playback: " + err.Message);
             }
 
             // do calls with Spotify and save token?
@@ -135,8 +172,6 @@ namespace Housewarming2022
             Dictionary<string, List<Color>> benchstrips = new Dictionary<string, List<Color>>();
             CurrentlyPlaying runningTrack = null;
 
-            List<Light> lights = await lifxClient.ListLights();
-
             while (true)
             {
                 CurrentlyPlaying currentTrack = null;
@@ -162,6 +197,7 @@ namespace Housewarming2022
                     continue;
                 }
                 runningTrack = currentTrack;
+                Console.WriteLine($"Now playing: {(runningTrack.Item as FullTrack).Name} - {(runningTrack.Item as FullTrack).Artists.First().Name}");
 
                 var artist = await spotify.Artists.Get((runningTrack.Item as FullTrack).Artists.First().Id);
 
@@ -209,170 +245,69 @@ namespace Housewarming2022
                 for (int i = 0; i < 8; i++)
                 {
                     // Length of tops and bottoms may be less than 8. If so, reiterate through the array
-                    topColourStrings[i] = tops[imageURL][i % tops[imageURL].Count].ToArgb().ToString("X8").Substring(2);
-                    bottomColourStrings[i] = bottoms[imageURL][i % bottoms[imageURL].Count].ToArgb().ToString("X8").Substring(2);
-                    bottomArtistColourStrings[i] = benchstrips[bottomImageURL][i % benchstrips[bottomImageURL].Count].ToArgb().ToString("X8").Substring(2);
+                    topColourStrings[i] = ToHex(tops[imageURL][i % tops[imageURL].Count]);
+                    bottomColourStrings[i] = ToHex(bottoms[imageURL][i % bottoms[imageURL].Count]);
+                    bottomArtistColourStrings[i] = ToHex(benchstrips[bottomImageURL][i % benchstrips[bottomImageURL].Count]);
                 }
 
                 double targetBrightness = Math.Max(0.6, Math.Min(0.6 + (DateTime.Now.Hour - 16) * 0.2, 1));
                 double duration = 1;
 
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "TV Backlight").Id + "|2-5"), new SetStateRequest()
+                List<Task> updates = new List<Task>();
+                void Set(Selector selector, string colour) => updates.Add(lifxClient.SetState(selector, new SetStateRequest()
                 {
                     Brightness = targetBrightness,
-                    Color = topColourStrings[0],
+                    Color = colour,
                     Duration = duration,
                     Fast = true
-                });
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "TV Backlight").Id + "|0-1"), new SetStateRequest()
-                {
-                    Brightness = targetBrightness,
-                    Color = topColourStrings[1],
-                    Duration = duration,
-                    Fast = true
-                });
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "TV Backlight").Id + "|6-7"), new SetStateRequest()
-                {
-                    Brightness = targetBrightness,
-                    Color = topColourStrings[2],
-                    Duration = duration,
-                    Fast = true
-                });
+                }));
 
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "Downlight TV Corner").Id), new SetStateRequest()
+                // TV strip (top half of album art): dominant colour in the middle, next two at either end.
+                // Skipped while no label is configured for it (strip not delivered yet).
+                if (Rig.TvStrip != null)
                 {
-                    Brightness = targetBrightness,
-                    Color = topColourStrings[0],
-                    Duration = duration,
-                    Fast = true
-                });
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "Downlight Entrance").Id), new SetStateRequest()
-                {
-                    Brightness = targetBrightness,
-                    Color = topColourStrings[1],
-                    Duration = duration,
-                    Fast = true
-                });
+                    string[] tvColours = { topColourStrings[1], topColourStrings[0], topColourStrings[2] };
+                    List<string> tvSegments = Rig.TvStrip.Segments(new[] { 1, 2, 1 });
+                    for (int i = 0; i < tvSegments.Count; i++)
+                    {
+                        Set(Rig.TvStrip.ZoneSelector(tvSegments[i]), tvColours[i]);
+                    }
+                }
 
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "Bench Light").Id + "|13-15"), new SetStateRequest()
+                // Lounge bulbs (top half of album art)
+                for (int i = 0; i < Rig.LoungeBulbs.Count; i++)
                 {
-                    Brightness = targetBrightness,
-                    Color = bottomColourStrings[0],
-                    Duration = duration,
-                    Fast = true
-                });
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "Bench Light").Id + "|10-12"), new SetStateRequest()
-                {
-                    Brightness = targetBrightness,
-                    Color = bottomColourStrings[1],
-                    Duration = duration,
-                    Fast = true
-                });
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "Bench Light").Id + "|8-9"), new SetStateRequest()
-                {
-                    Brightness = targetBrightness,
-                    Color = bottomColourStrings[2],
-                    Duration = duration,
-                    Fast = true
-                });
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "Bench Light").Id + "|6-7"), new SetStateRequest()
-                {
-                    Brightness = targetBrightness,
-                    Color = bottomColourStrings[3],
-                    Duration = duration,
-                    Fast = true
-                });
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "Bench Light").Id + "|4-5"), new SetStateRequest()
-                {
-                    Brightness = targetBrightness,
-                    Color = bottomArtistColourStrings[2],
-                    Duration = duration,
-                    Fast = true
-                });
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "Bench Light").Id + "|2-3"), new SetStateRequest()
-                {
-                    Brightness = targetBrightness,
-                    Color = bottomArtistColourStrings[1],
-                    Duration = duration,
-                    Fast = true
-                });
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "Bench Light").Id + "|0-1"), new SetStateRequest()
-                {
-                    Brightness = targetBrightness,
-                    Color = bottomArtistColourStrings[0],
-                    Duration = duration,
-                    Fast = true
-                });
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "Downstairs 6").Id), new SetStateRequest()
-                {
-                    Brightness = targetBrightness,
-                    Color = topColourStrings[2],
-                    Duration = duration,
-                    Fast = true
-                });
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "Downstairs 5").Id), new SetStateRequest()
-                {
-                    Brightness = targetBrightness,
-                    Color = topColourStrings[3],
-                    Duration = duration,
-                    Fast = true
-                });
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "Kitchen 2").Id), new SetStateRequest()
-                {
-                    Brightness = targetBrightness,
-                    Color = topColourStrings[4],
-                    Duration = duration,
-                    Fast = true
-                });
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "Corridor").Id), new SetStateRequest()
-                {
-                    Brightness = targetBrightness,
-                    Color = tops[imageURL].Last().ToArgb().ToString("X8").Substring(2),
-                    Duration = duration,
-                    Fast = true
-                });
+                    Set(new Selector.LightId(Rig.LoungeBulbs[i].Id), topColourStrings[i]);
+                }
 
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "Downstairs 4").Id), new SetStateRequest()
-                {
-                    Brightness = targetBrightness,
-                    Color = bottomColourStrings[0],
-                    Duration = duration,
-                    Fast = true
-                });
+                // Corridor bulb: least vibrant of the top colours, as a softer lead-in to the lounge
+                Set(new Selector.LightId(Rig.Corridor.Id), ToHex(tops[imageURL].Last()));
 
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "Downstairs 3").Id), new SetStateRequest()
+                // Kitchen cabinet strip: zone 0 is the end nearest the TV, so it starts with the bottom half of
+                // the album art (blending into the TV strip) and fades into artist colours at the far end.
+                string[] kitchenColours =
                 {
-                    Brightness = targetBrightness,
-                    Color = bottomColourStrings[1],
-                    Duration = duration,
-                    Fast = true
-                });
+                    bottomColourStrings[0], bottomColourStrings[1], bottomColourStrings[2], bottomColourStrings[3],
+                    bottomArtistColourStrings[2], bottomArtistColourStrings[1], bottomArtistColourStrings[0]
+                };
+                List<string> kitchenSegments = Rig.KitchenStrip.Segments(Enumerable.Repeat(1, kitchenColours.Length).ToArray());
+                for (int i = 0; i < kitchenSegments.Count; i++)
+                {
+                    Set(Rig.KitchenStrip.ZoneSelector(kitchenSegments[i]), kitchenColours[i]);
+                }
 
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "Kitchen 1").Id), new SetStateRequest()
+                try
                 {
-                    Brightness = targetBrightness,
-                    Color = bottomColourStrings[2],
-                    Duration = duration,
-                    Fast = true
-                });
-
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "Downstairs 1").Id), new SetStateRequest()
+                    await Task.WhenAll(updates);
+                }
+                catch (Exception err)
                 {
-                    Brightness = targetBrightness,
-                    Color = bottomColourStrings[3],
-                    Duration = duration,
-                    Fast = true
-                });
-
-                lifxClient.SetState(new Selector.LightLabel(lights.First(s => s.Label == "Downstairs 2").Id), new SetStateRequest()
-                {
-                    Brightness = targetBrightness,
-                    Color = bottomColourStrings[4],
-                    Duration = duration,
-                    Fast = true
-                });
+                    Console.WriteLine("LIFX update failed: " + err.Message);
+                }
             }
         }
+
+        static string ToHex(Color c) => c.ToArgb().ToString("X8").Substring(2);
 
         public static async Task<List<Color>> GetTopPrimaryColoursAsync(Bitmap bitmap)
         {
