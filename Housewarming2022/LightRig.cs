@@ -2,6 +2,7 @@ using LifxCloud.NET.Models;
 using Microsoft.Extensions.Configuration;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 
 namespace Housewarming2022
@@ -18,6 +19,13 @@ namespace Housewarming2022
 
         /// <summary>Null while no TV strip label is configured (strip not delivered yet).</summary>
         public Strip TvStrip { get; private set; }
+
+        // Per-bulb brightness, keyed by light id, for bulbs that need a different level from the rest
+        // (the LIFX Everyday bulbs are dimmer in colour mode than in white mode)
+        private Dictionary<string, double> brightnessOverrides = new Dictionary<string, double>();
+
+        public double BrightnessFor(Light light, double partyBrightness) =>
+            brightnessOverrides.TryGetValue(light.Id, out double brightness) ? brightness : partyBrightness;
 
         public static LightRig Resolve(IConfigurationSection config, List<Light> lights)
         {
@@ -74,6 +82,24 @@ namespace Housewarming2022
                 rig.TvStrip = FindStrip("TvStrip", tv);
             }
 
+            // Optional "BrightnessOverrides": { "<bulb label>": <0-1> } for the lounge and corridor bulbs
+            foreach (IConfigurationSection entry in config.GetSection("BrightnessOverrides").GetChildren())
+            {
+                Light bulb = rig.LoungeBulbs.Append(rig.Corridor).FirstOrDefault(l => l != null && l.Label == entry.Key);
+                if (bulb == null)
+                {
+                    missing.Add($"BrightnessOverrides: '{entry.Key}' isn't one of the configured lounge or corridor bulbs");
+                }
+                else if (!double.TryParse(entry.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double brightness) || brightness <= 0 || brightness > 1)
+                {
+                    missing.Add($"BrightnessOverrides: '{entry.Key}' must be a brightness between 0 and 1");
+                }
+                else
+                {
+                    rig.brightnessOverrides[bulb.Id] = brightness;
+                }
+            }
+
             if (missing.Count > 0)
             {
                 throw new InvalidOperationException(
@@ -86,6 +112,10 @@ namespace Housewarming2022
             if (rig.TvStrip != null)
             {
                 Console.WriteLine($"TV strip: {rig.TvStrip.Light.Label} ({rig.TvStrip.Zones} zones)");
+            }
+            foreach (Light bulb in rig.LoungeBulbs.Append(rig.Corridor).Where(l => rig.brightnessOverrides.ContainsKey(l.Id)))
+            {
+                Console.WriteLine($"Brightness override: {bulb.Label} at {rig.brightnessOverrides[bulb.Id]:P0}");
             }
             return rig;
         }

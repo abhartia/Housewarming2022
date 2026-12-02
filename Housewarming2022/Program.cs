@@ -239,12 +239,13 @@ namespace Housewarming2022
                 double duration = TransitionSeconds;
 
                 List<Task> updates = new List<Task>();
-                void Set(Selector selector, string colour) => updates.Add(lifxClient.SetState(selector, new SetStateRequest()
+                void Set(Selector selector, string colour, double? brightness = null) => updates.Add(lifxClient.SetState(selector, new SetStateRequest()
                 {
-                    Brightness = targetBrightness,
+                    Brightness = brightness ?? targetBrightness,
                     Color = colour,
                     Duration = duration,
-                    Fast = true
+                    // Not "fast": with it, the LIFX Everyday bulbs jump to the new colour instead of fading
+                    Fast = false
                 }));
 
                 // The room stays warm white; album art only tints it. See Accent() for how strength works.
@@ -265,11 +266,11 @@ namespace Housewarming2022
                 // Lounge bulbs: warm white with a light tint of the two most vibrant album colours
                 for (int i = 0; i < Rig.LoungeBulbs.Count; i++)
                 {
-                    Set(new Selector.LightId(Rig.LoungeBulbs[i].Id), Accent(topColours[i], BulbAccent));
+                    Set(new Selector.LightId(Rig.LoungeBulbs[i].Id), Accent(topColours[i], BulbAccent), Rig.BrightnessFor(Rig.LoungeBulbs[i], targetBrightness));
                 }
 
                 // Corridor bulb: lead-in to the lounge, only the faintest tint
-                Set(new Selector.LightId(Rig.Corridor.Id), Accent(topColours[2], CorridorAccent));
+                Set(new Selector.LightId(Rig.Corridor.Id), Accent(topColours[2], CorridorAccent), Rig.BrightnessFor(Rig.Corridor, targetBrightness));
 
                 // Kitchen cabinet strip: two soft pools of colour on a warm white strip, one from the image's best
                 // accent and one from the bottom half's. Each song puts them somewhere new, roughly opposite each
@@ -323,15 +324,20 @@ namespace Housewarming2022
         const double MinAccentSaturation = 0.1;
         const double MinAccentChroma = 0.04;
 
+        // The LIFX Everyday bulbs switch into a separate white mode at exactly zero saturation, and that switch
+        // jumps instead of fading. "Plain" warm white is therefore a barely-visible amber tint, never zero.
+        const double PlainWhiteSaturation = 0.02;
+
         /// <summary>
         /// LIFX colour for warm white tinted towards the accent's hue at a fixed strength, so a muted but
-        /// clearly-hued colour (like a blue-grey sky) still shows. No accent means plain warm white.
+        /// clearly-hued colour (like a blue-grey sky) still shows. No accent, or a tint too faint to see,
+        /// means plain warm white.
         /// </summary>
         static string Accent(Color? c, double strength)
         {
-            if (c == null || strength == 0)
+            if (c == null || strength < PlainWhiteSaturation)
             {
-                return FormattableString.Invariant($"saturation:0 kelvin:{WarmKelvin}");
+                return FormattableString.Invariant($"hue:{WarmHue:0} saturation:{PlainWhiteSaturation:0.00} kelvin:{WarmKelvin}");
             }
             return FormattableString.Invariant($"hue:{c.Value.GetHue():0} saturation:{strength:0.00} kelvin:{WarmKelvin}");
         }
