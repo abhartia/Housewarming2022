@@ -32,8 +32,13 @@ namespace Housewarming2022
 
         static LightRig Rig;
 
+        // Run with --keep-music to sync the lights to whatever is already playing instead of starting the party playlist
+        static bool KeepMusic;
+
         static async Task Main(string[] args)
         {
+            KeepMusic = args.Contains("--keep-music");
+
             var builder = new ConfigurationBuilder().AddJsonFile("appSettings.json")
                             .AddEnvironmentVariables();
             var configurationRoot = builder.Build();
@@ -112,6 +117,20 @@ namespace Housewarming2022
 
             Console.WriteLine("Spotify login OK.");
 
+            if (KeepMusic)
+            {
+                Console.WriteLine("--keep-music: following whatever is already playing.");
+            }
+            else
+            {
+                await StartPartyPlaylist(spotify);
+            }
+
+            SyncLights(lifxClient, spotify, oAuthClient, SpotifyRefreshToken);
+        }
+
+        static async Task StartPartyPlaylist(SpotifyClient spotify)
+        {
             try
             {
                 DeviceResponse devices = await spotify.Player.GetAvailableDevices();
@@ -144,9 +163,6 @@ namespace Housewarming2022
             {
                 Console.WriteLine("Couldn't start playback: " + err.Message);
             }
-
-            // do calls with Spotify and save token?
-            SyncLights(lifxClient, spotify, oAuthClient, SpotifyRefreshToken);
         }
 
         public static async Task<Bitmap> GetBitmapFromUrlAsync(string url)
@@ -220,7 +236,7 @@ namespace Housewarming2022
                 Color?[] bottomColours = Cycle(bottoms[imageURL]);
 
                 double targetBrightness = PartyBrightness;
-                double duration = 1;
+                double duration = TransitionSeconds;
 
                 List<Task> updates = new List<Task>();
                 void Set(Selector selector, string colour) => updates.Add(lifxClient.SetState(selector, new SetStateRequest()
@@ -278,6 +294,8 @@ namespace Housewarming2022
         // Base white for every light, and how strongly an accent tints it (0 = plain warm white, 1 = full colour)
         const int WarmKelvin = 2200;
         const double PartyBrightness = 0.8;
+        // How long each light takes to fade to the new song's colours
+        const double TransitionSeconds = 4;
         const double TvStripAccent = 0.4;
         const double BulbAccent = 0.18;
         const double CorridorAccent = 0.08;
